@@ -54,6 +54,7 @@ architecture sim of tb_cdc_stress_case is
   signal hs_count : natural := 0;   -- words delivered
   signal hs_done  : boolean := false;
   signal hs_t_acc, hs_t_valid : time := 0 ns;   -- last accept, last delivery
+  signal hs_flying : boolean := false;          -- accepted, not yet delivered
 
   constant C_POISON : std_logic_vector(15 downto 0) := x"DEAD";
 
@@ -181,7 +182,9 @@ begin
   p_fifo_stages : process (empty, full)
   begin
     if empty'event and empty = '0' then
-      assert wr_cnt > rd_cnt and now - wr_time(rd_cnt mod 64) > 2 * T_B
+      assert wr_cnt > rd_cnt
+        report "fifo_async: not empty with nothing to read" severity failure;
+      assert now - wr_time(rd_cnt mod 64) > 2 * T_B
         report "fifo_async: empty cleared before the write pointer " &
                "passed two flops"
         severity failure;
@@ -222,10 +225,16 @@ begin
     end if;
   end process p_dst;
 
-  p_hs_time : process (clk_a)
+  p_hs_time : process (clk_a, dst_valid, hs_rst_a)
   begin
-    if rising_edge(clk_a) and src_send = '1' and src_ready = '1' then
-      hs_t_acc <= now;
+    if hs_rst_a = '1' or (dst_valid'event and dst_valid = '1') then
+      hs_flying <= false;
+    elsif rising_edge(clk_a) and src_send = '1' and src_ready = '1' then
+      assert not hs_flying
+        report "bus_sync_handshake: word accepted with another in flight"
+        severity failure;
+      hs_flying <= true;
+      hs_t_acc  <= now;
     end if;
   end process p_hs_time;
 
