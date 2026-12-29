@@ -3,3 +3,5 @@ fifo_never_full|fifo_async|0,/        full_r <= '1';/s//        full_r <= '0';/|
 fifo_late_empty|fifo_async|s/if rd_gray_next = wr_gray_r2 then/if rd_gray = wr_gray_r2 then/|fifo_async:
 hs_no_wait|bus_sync_handshake|s/busy      <= req_tgl xor ack_sync(1);.*/busy      <= '0';/|bus_sync_handshake:
 hs_live_data|bus_sync_handshake|s/dst_data_r  <= data_hold;.*/dst_data_r  <= src_data;/|bus_sync_handshake: word
+hs_capture_in_reset|bus_sync_handshake|s/        ack_tgl     <= '0';/        ack_tgl     <= '0'; if req_sync(1) \/= ack_tgl then dst_data_r <= data_hold; end if;/|bus_sync_handshake: dst_data changed without dst_valid
+hs_ready_in_reset|bus_sync_handshake|s/src_ready <= not busy and not src_rst;/src_ready <= not busy;/|bus_sync_handshake: src_ready during reset

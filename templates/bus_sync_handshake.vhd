@@ -10,7 +10,8 @@
 -- commands, and an async FIFO for streams.
 --
 -- Assert src_rst and dst_rst together (each synchronous to its own clock):
--- both toggles must agree on their idle value after reset.
+-- both toggles must agree on their idle value after reset.  A reset drops a
+-- word in flight: `dst_data` keeps the last word that had `dst_valid`.
 --
 -- Constraints (Vivado; u_hs is this instance):
 --   set_max_delay -datapath_only -from [get_cells u_hs/data_hold_reg[*]] \
@@ -35,7 +36,7 @@ entity {{entity|$file}} is
     src_rst   : in  std_logic;                            -- synchronous, active high
     src_data  : in  std_logic_vector(G_WIDTH - 1 downto 0);
     src_send  : in  std_logic;                            -- ignored unless src_ready
-    src_ready : out std_logic;                            -- idle: a transfer may start
+    src_ready : out std_logic;                            -- idle and not in reset
     -- destination domain
     dst_clk   : in  std_logic;
     dst_rst   : in  std_logic;                            -- synchronous, active high
@@ -70,19 +71,22 @@ architecture rtl of {{entity}} is
 begin
 
   busy      <= req_tgl xor ack_sync(1);      -- request not yet acknowledged
-  src_ready <= not busy;
+  src_ready <= not busy and not src_rst;
 
+  -- The data registers have no reset value, so nothing may load them while
+  -- in reset: the reset branch excludes the capture instead of overriding it.
   p_src : process (src_clk)
   begin
     if rising_edge(src_clk) then
-      ack_sync <= ack_sync(0) & ack_tgl;
-      if src_send = '1' and busy = '0' then
-        data_hold <= src_data;               -- freeze the word ...
-        req_tgl   <= not req_tgl;            -- ... and ask
-      end if;
       if src_rst = '1' then
         req_tgl  <= '0';
         ack_sync <= (others => '0');
+      else
+        ack_sync <= ack_sync(0) & ack_tgl;
+        if src_send = '1' and busy = '0' then
+          data_hold <= src_data;             -- freeze the word ...
+          req_tgl   <= not req_tgl;          -- ... and ask
+        end if;
       end if;
     end if;
   end process p_src;
@@ -90,17 +94,18 @@ begin
   p_dst : process (dst_clk)
   begin
     if rising_edge(dst_clk) then
-      req_sync    <= req_sync(0) & req_tgl;
-      dst_valid_r <= '0';
-      if req_sync(1) /= ack_tgl then         -- new request
-        dst_data_r  <= data_hold;            -- stable for >= 1 dst_clk by now
-        dst_valid_r <= '1';
-        ack_tgl     <= req_sync(1);          -- acknowledge
-      end if;
       if dst_rst = '1' then
         req_sync    <= (others => '0');
         ack_tgl     <= '0';
         dst_valid_r <= '0';
+      else
+        req_sync    <= req_sync(0) & req_tgl;
+        dst_valid_r <= '0';
+        if req_sync(1) /= ack_tgl then       -- new request
+          dst_data_r  <= data_hold;          -- stable for >= 1 dst_clk by now
+          dst_valid_r <= '1';
+          ack_tgl     <= req_sync(1);        -- acknowledge
+        end if;
       end if;
     end if;
   end process p_dst;

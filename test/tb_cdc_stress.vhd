@@ -1,7 +1,8 @@
 -- fifo_async and bus_sync_handshake at ten clock ratios, from equal clocks to
 -- 1:116 in both directions, with random stalls on both sides.  Each case
--- checks that every word arrives once, in order, and that the FIFO really
--- ran full or empty.  The planted faults in test/cdc_mutants.txt must each
+-- checks that every word arrives once, in order, that the FIFO really ran
+-- full or empty, and that a reset of the handshake with a word in flight
+-- drops that word cleanly.  The planted faults in test/cdc_mutants.txt must each
 -- make this testbench fail.  Run by `make check'.
 
 library ieee;
@@ -42,7 +43,12 @@ architecture sim of tb_cdc_stress_case is
 
   signal src_data, dst_data : std_logic_vector(15 downto 0) := (others => '0');
   signal src_send, src_ready, dst_valid : std_logic := '0';
-  signal hs_done : boolean := false;
+  signal hs_rst_a, hs_rst_b : std_logic := '1';
+  signal hs_last  : std_logic_vector(15 downto 0) := (others => '0');
+  signal hs_count : natural := 0;   -- words delivered
+  signal hs_done  : boolean := false;
+
+  constant C_POISON : std_logic_vector(15 downto 0) := x"DEAD";
 
   function fifo_word (n : natural) return std_logic_vector is
   begin
@@ -147,21 +153,68 @@ begin
 
   -- bus_sync_handshake -------------------------------------------------------
   u_hs : entity work.bus_sync_handshake
-    port map (src_clk => clk_a, src_rst => rst_a, src_data => src_data,
+    port map (src_clk => clk_a, src_rst => hs_rst_a, src_data => src_data,
               src_send => src_send, src_ready => src_ready,
-              dst_clk => clk_b, dst_rst => rst_b, dst_data => dst_data,
+              dst_clk => clk_b, dst_rst => hs_rst_b, dst_data => dst_data,
               dst_valid => dst_valid);
 
-  -- src_data changes on every clock, also while a transfer is in flight, so
-  -- only the frozen copy gives the right word.
+  -- dst_data may change only together with dst_valid, in and out of reset.
+  p_dst : process (clk_b)
+  begin
+    if rising_edge(clk_b) then
+      if dst_valid = '1' then
+        assert dst_data /= C_POISON
+          report "bus_sync_handshake: a word offered during reset arrived"
+          severity failure;
+        assert hs_count >= C_HS_WORDS or dst_data = hs_word(hs_count)
+          report "bus_sync_handshake: word " & integer'image(hs_count) &
+                 " is wrong" severity failure;
+        hs_last  <= dst_data;
+        hs_count <= hs_count + 1;
+      else
+        assert dst_data = hs_last
+          report "bus_sync_handshake: dst_data changed without dst_valid"
+          severity failure;
+      end if;
+    end if;
+  end process p_dst;
+
+  -- First a stream: src_data changes on every clock, also while a transfer
+  -- is in flight, so only the frozen copy gives the right word.  Then resets
+  -- that land 0 to 5 dst_clk after a word was accepted, so one of them hits
+  -- the transfer in flight at every clock ratio.
   p_src : process
     variable s1    : positive := 3;
     variable s2    : positive := 77;
     variable r     : real;
     variable n     : natural := 0;   -- words accepted
     variable noise : natural := 0;
+    variable count : natural;
+
+    procedure send (word : std_logic_vector(15 downto 0)) is
+    begin
+      src_send <= '1';
+      src_data <= word;
+      loop
+        wait until rising_edge(clk_a);
+        exit when src_ready = '1';
+      end loop;
+      src_send <= '0';
+    end procedure send;
+
+    procedure wait_dst (edges : natural) is
+    begin
+      for i in 1 to edges loop
+        wait until rising_edge(clk_b);
+      end loop;
+    end procedure wait_dst;
   begin
-    wait until rst_a = '0' and rst_b = '0';
+    wait for 8 * T_A + 8 * T_B;
+    wait until rising_edge(clk_a);
+    hs_rst_a <= '0';
+    wait until rising_edge(clk_b);
+    hs_rst_b <= '0';
+
     while n < C_HS_WORDS loop
       wait until rising_edge(clk_a);
       if src_send = '1' and src_ready = '1' then
@@ -178,30 +231,50 @@ begin
       end if;
     end loop;
     src_send <= '0';
-    wait;
-  end process p_src;
+    wait until hs_count = C_HS_WORDS;
 
-  p_dst : process
-    variable n : natural := 0;   -- words received
-  begin
-    wait until rst_a = '0' and rst_b = '0';
-    while n < C_HS_WORDS loop
+    for k in 0 to 5 loop
+      wait until rising_edge(clk_a);
+      send(std_logic_vector(to_unsigned(16#A500# + k, 16)));
+      wait_dst(k);
+      hs_rst_b <= '1';
+      wait until rising_edge(clk_a);
+      hs_rst_a <= '1';
+      src_send <= '1';              -- offered during reset: must be ignored
+      src_data <= C_POISON;
+      wait_dst(3);
+      count := hs_count;
+      for i in 1 to 8 loop
+        wait until rising_edge(clk_a);
+        assert src_ready = '0'
+          report "bus_sync_handshake: src_ready during reset" severity failure;
+      end loop;
+      wait_dst(8);
+      src_send <= '0';
+      wait until rising_edge(clk_a);
+      hs_rst_a <= '0';
       wait until rising_edge(clk_b);
-      if dst_valid = '1' then
-        assert dst_data = hs_word(n)
-          report "bus_sync_handshake: word " & integer'image(n) & " is wrong"
-          severity failure;
-        n := n + 1;
-      end if;
-    end loop;
-    for i in 1 to 20 loop
+      hs_rst_b <= '0';
+      wait_dst(6);
+      for i in 1 to 6 loop
+        wait until rising_edge(clk_a);
+      end loop;
+      assert hs_count = count
+        report "bus_sync_handshake: a word appeared during or after reset"
+        severity failure;
+      send(std_logic_vector(to_unsigned(16#5A00# + k, 16)));
+      wait until hs_count = count + 1;
       wait until rising_edge(clk_b);
-      assert dst_valid = '0'
-        report "bus_sync_handshake: a word after the last one" severity failure;
+      assert hs_last = std_logic_vector(to_unsigned(16#5A00# + k, 16))
+        report "bus_sync_handshake: wrong word after reset" severity failure;
     end loop;
+
+    wait_dst(20);
+    assert hs_count = count + 1
+      report "bus_sync_handshake: a word after the last one" severity failure;
     hs_done <= true;
     wait;
-  end process p_dst;
+  end process p_src;
 
   p_end : process
   begin
