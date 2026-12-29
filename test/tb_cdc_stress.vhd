@@ -1,9 +1,10 @@
 -- fifo_async and bus_sync_handshake at ten clock ratios, from equal clocks to
 -- 1:116 in both directions, with random stalls on both sides.  Each case
 -- checks that every word arrives once, in order, that the FIFO really ran
--- full or empty, and that a reset of the handshake with a word in flight
--- drops that word cleanly.  The planted faults in test/cdc_mutants.txt must each
--- make this testbench fail.  Run by `make check'.
+-- full or empty, that a reset of the handshake with a word in flight drops
+-- that word cleanly, and that every crossing takes two flops.  The planted
+-- faults in test/cdc_mutants.txt must each make this testbench fail.  Run by
+-- `make check'.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -41,12 +42,18 @@ architecture sim of tb_cdc_stress_case is
   signal saw_full, saw_empty : boolean := false;
   signal fifo_done : boolean := false;
 
+  constant C_DEPTH : positive := 16;
+  type t_times is array (0 to 63) of time;
+  signal wr_time, rd_time : t_times := (others => 0 ns);   -- of each access
+  signal wr_cnt, rd_cnt   : natural := 0;   -- writes accepted, reads started
+
   signal src_data, dst_data : std_logic_vector(15 downto 0) := (others => '0');
   signal src_send, src_ready, dst_valid : std_logic := '0';
   signal hs_rst_a, hs_rst_b : std_logic := '1';
   signal hs_last  : std_logic_vector(15 downto 0) := (others => '0');
   signal hs_count : natural := 0;   -- words delivered
   signal hs_done  : boolean := false;
+  signal hs_t_acc, hs_t_valid : time := 0 ns;   -- last accept, last delivery
 
   constant C_POISON : std_logic_vector(15 downto 0) := x"DEAD";
 
@@ -79,6 +86,7 @@ begin
 
   -- fifo_async ---------------------------------------------------------------
   u_fifo : entity work.fifo_async
+    generic map (G_WIDTH => 8, G_DEPTH_LOG2 => 4)
     port map (wr_clk => clk_a, wr_rst => rst_a, wr_en => wr_en,
               wr_data => wr_data, full => full,
               rd_clk => clk_b, rd_rst => rst_b, rd_en => rd_en,
@@ -151,6 +159,41 @@ begin
     wait;
   end process p_rd;
 
+  p_fifo_wr_time : process (clk_a)
+  begin
+    if rising_edge(clk_a) and wr_en = '1' and full = '0' then
+      wr_time(wr_cnt mod 64) <= now;
+      wr_cnt <= wr_cnt + 1;
+    end if;
+  end process p_fifo_wr_time;
+
+  p_fifo_rd_time : process (clk_b)
+  begin
+    if rising_edge(clk_b) and rd_en = '1' and empty = '0' then
+      rd_time(rd_cnt mod 64) <= now;
+      rd_cnt <= rd_cnt + 1;
+    end if;
+  end process p_fifo_rd_time;
+
+  -- A flag may follow the other side's pointer only after that pointer has
+  -- passed two flops on this side, which takes more than two periods.  A
+  -- synchronizer of one flop gives the same data and is caught only here.
+  p_fifo_stages : process (empty, full)
+  begin
+    if empty'event and empty = '0' then
+      assert wr_cnt > rd_cnt and now - wr_time(rd_cnt mod 64) > 2 * T_B
+        report "fifo_async: empty cleared before the write pointer " &
+               "passed two flops"
+        severity failure;
+    end if;
+    if full'event and full = '0' and wr_cnt >= C_DEPTH then
+      assert now - rd_time((wr_cnt - C_DEPTH) mod 64) > 2 * T_A
+        report "fifo_async: full cleared before the read pointer " &
+               "passed two flops"
+        severity failure;
+    end if;
+  end process p_fifo_stages;
+
   -- bus_sync_handshake -------------------------------------------------------
   u_hs : entity work.bus_sync_handshake
     port map (src_clk => clk_a, src_rst => hs_rst_a, src_data => src_data,
@@ -178,6 +221,31 @@ begin
       end if;
     end if;
   end process p_dst;
+
+  p_hs_time : process (clk_a)
+  begin
+    if rising_edge(clk_a) and src_send = '1' and src_ready = '1' then
+      hs_t_acc <= now;
+    end if;
+  end process p_hs_time;
+
+  -- Same rule as for the FIFO flags, for the request and the acknowledge.
+  p_hs_stages : process (dst_valid, src_ready)
+  begin
+    if dst_valid'event and dst_valid = '1' then
+      assert now - hs_t_acc > 2 * T_B
+        report "bus_sync_handshake: word delivered before the request " &
+               "passed two flops"
+        severity failure;
+      hs_t_valid <= now;
+    end if;
+    if src_ready'event and src_ready = '1' and hs_rst_a = '0' then
+      assert now - hs_t_valid > T_A          -- src_ready is not registered
+        report "bus_sync_handshake: ready before the acknowledge " &
+               "passed two flops"
+        severity failure;
+    end if;
+  end process p_hs_stages;
 
   -- First a stream: src_data changes on every clock, also while a transfer
   -- is in flight, so only the frozen copy gives the right word.  Then resets
