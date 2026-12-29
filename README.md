@@ -586,7 +586,7 @@ make examples # the worked examples: each testbench passes and every
 make check    # all four
 ```
 
-`make sim` runs ten testbenches, plus four runs that must fail and ten
+`make sim` runs ten testbenches, plus four runs that must fail and thirteen
 planted faults that must be caught:
 
 - `entity_arch_tb`: the rendered `testbench` template against `entity_arch`.
@@ -636,17 +636,20 @@ planted faults that must be caught:
   ten clock ratios, from equal clocks to 1:116 in both directions, with
   random stalls on both sides: 4000 words through the FIFO and 500 through
   the handshake per ratio, each word once and in order, and the FIFO must
-  run full or empty. The handshake is then reset six times, 0 to 5 dst_clk
-  after a word was accepted, with a word offered during the reset:
-  `dst_data` may change only together with `dst_valid`, the offered word
-  must not arrive, and the next word must. Timing checks hold each flag and
+  run full or empty. Each is then reset six times with words inside (the
+  handshake 0 to 5 dst_clk after a word was accepted), the two resets
+  asserted and released in both orders, with a word offered during the
+  reset: the FIFO must report full, `dst_data` may change only together
+  with `dst_valid`, the offered word and the old words must not arrive,
+  and the next words must. Timing checks hold each flag and
   each handshake step to the delay of two synchronizer flops, because a
   one-flop synchronizer moves the same data and no data check sees it.
-  `test/cdc_mutants.txt` lists ten faults (a FIFO that never reports full,
-  an empty flag one read late, a source that does not wait for the
+  `test/cdc_mutants.txt` lists thirteen faults (a FIFO that never reports
+  full, an empty flag one read late, a source that does not wait for the
   acknowledge, a destination that reads the live word, a destination that
-  loads a word during reset, a source that reports ready during reset, and
-  a one-flop synchronizer in each of the four crossings);
+  loads a word during reset, a source that reports ready during reset, a
+  one-flop synchronizer in each of the four crossings, and a FIFO that in
+  reset reports not full, reports not empty, or keeps its write pointer);
   `test/run-cdc-mutants.sh` plants each one and the testbench must fail.
   Simulation still cannot show metastability or timing: that needs the
   constraints and the vendor's timing and CDC reports.

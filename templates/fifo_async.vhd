@@ -1,7 +1,12 @@
 {{!CDC: asynchronous FIFO, Gray-coded pointers, separate write and read clocks}}
 {{>header.vhd}}
 
--- Assert wr_rst and rd_rst together and long enough for both clocks.
+-- Reset both sides together (each reset synchronous to its own clock): the
+-- second must take effect within two periods of its clock after the first,
+-- and neither may be released before the other has taken effect.  Until the
+-- second takes effect, the side still running may show wrong flags.  A reset
+-- drops the words in the FIFO; `full` is high in reset, so a word offered
+-- then is refused.
 -- Constraints (Vivado): set_max_delay -datapath_only on the Gray pointers
 -- (wr_gray -> wr_gray_r1, rd_gray -> rd_gray_w1), ideally with set_bus_skew.
 -- Read data is valid one rd_clk after rd_en, flagged by rd_valid.
@@ -21,7 +26,7 @@ entity {{entity|$file}} is
     wr_rst   : in  std_logic;                          -- synchronous, active high
     wr_en    : in  std_logic;                          -- ignored when full
     wr_data  : in  std_logic_vector(G_WIDTH - 1 downto 0);
-    full     : out std_logic;
+    full     : out std_logic;                          -- also high in reset
     -- read side
     rd_clk   : in  std_logic;
     rd_rst   : in  std_logic;                          -- synchronous, active high
@@ -52,7 +57,7 @@ architecture rtl of {{entity}} is
   signal wr_gray      : gray_t := (others => '0');
   signal wr_bin_next  : ptr_t;
   signal wr_gray_next : gray_t;
-  signal full_r       : std_logic := '0';
+  signal full_r       : std_logic := '1';
   signal do_wr        : std_logic;
   signal rd_gray_w1   : gray_t := (others => '0');   -- read pointer, seen from
   signal rd_gray_w2   : gray_t := (others => '0');   -- the write domain
@@ -105,7 +110,7 @@ begin
       if wr_rst = '1' then
         wr_bin     <= (others => '0');
         wr_gray    <= (others => '0');
-        full_r     <= '0';
+        full_r     <= '1';
         rd_gray_w1 <= (others => '0');
         rd_gray_w2 <= (others => '0');
       end if;

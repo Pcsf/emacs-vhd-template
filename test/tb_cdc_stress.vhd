@@ -1,8 +1,9 @@
 -- fifo_async and bus_sync_handshake at ten clock ratios, from equal clocks to
 -- 1:116 in both directions, with random stalls on both sides.  Each case
 -- checks that every word arrives once, in order, that the FIFO really ran
--- full or empty, that a reset of the handshake with a word in flight drops
--- that word cleanly, and that every crossing takes two flops.  The planted
+-- full or empty, that a reset with words in the FIFO or a word in flight in
+-- the handshake drops them cleanly, with the two resets in either order, and
+-- that every crossing takes two flops.  The planted
 -- faults in test/cdc_mutants.txt must each make this testbench fail.  Run by
 -- `make check'.
 
@@ -41,6 +42,9 @@ architecture sim of tb_cdc_stress_case is
   signal wr_data, rd_data : std_logic_vector(7 downto 0) := (others => '0');
   signal saw_full, saw_empty : boolean := false;
   signal fifo_done : boolean := false;
+  signal fifo_stream_done : boolean := false;
+  signal fifo_seg    : natural := 0;   -- stretch of words between two resets
+  signal fifo_seg_rd : natural := 0;   -- words of it read so far
 
   constant C_DEPTH : positive := 16;
   type t_times is array (0 to 63) of time;
@@ -57,11 +61,17 @@ architecture sim of tb_cdc_stress_case is
   signal hs_flying : boolean := false;          -- accepted, not yet delivered
 
   constant C_POISON : std_logic_vector(15 downto 0) := x"DEAD";
+  constant C_FIFO_POISON : std_logic_vector(7 downto 0) := x"EE";
 
   function fifo_word (n : natural) return std_logic_vector is
   begin
     return std_logic_vector(to_unsigned(n mod 256, 8));
   end function fifo_word;
+
+  function seg_word (seg, n : natural) return std_logic_vector is
+  begin
+    return std_logic_vector(to_unsigned((seg * 37 + n * 3 + 1) mod 256, 8));
+  end function seg_word;
 
   function hs_word (n : natural) return std_logic_vector is
   begin
@@ -74,16 +84,6 @@ begin
 
   clk_a <= not clk_a after T_A / 2 when not done_i else '0';
   clk_b <= not clk_b after T_B / 2 when not done_i else '0';
-
-  p_rst : process
-  begin
-    wait for 8 * T_A + 8 * T_B;
-    wait until rising_edge(clk_a);
-    rst_a <= '0';
-    wait until rising_edge(clk_b);
-    rst_b <= '0';
-    wait;
-  end process p_rst;
 
   -- fifo_async ---------------------------------------------------------------
   u_fifo : entity work.fifo_async
@@ -98,14 +98,37 @@ begin
     variable s2 : positive := 97;
     variable r  : real;
     variable n  : natural := 0;   -- words accepted
+    variable m  : natural;
+
+    procedure put (word : std_logic_vector(7 downto 0)) is
+    begin
+      wr_en   <= '1';
+      wr_data <= word;
+      loop
+        wait until rising_edge(clk_a);
+        exit when full = '0';
+      end loop;
+      wr_en <= '0';
+    end procedure put;
+
+    procedure wait_rd (edges : natural) is
+    begin
+      for i in 1 to edges loop
+        wait until rising_edge(clk_b);
+      end loop;
+    end procedure wait_rd;
   begin
-    wait until rst_a = '0' and rst_b = '0';
+    wait for 8 * T_A + 8 * T_B;
+    wait until rising_edge(clk_a);
+    rst_a <= '0';
+    wait until rising_edge(clk_b);
+    rst_b <= '0';
     while n < C_FIFO_WORDS loop
       wait until rising_edge(clk_a);
       if wr_en = '1' and full = '0' then
         n := n + 1;
       end if;
-      if full = '1' then
+      if full = '1' and n > 0 then
         saw_full <= true;
       end if;
       uniform(s1, s2, r);
@@ -117,6 +140,79 @@ begin
       end if;
     end loop;
     wr_en <= '0';
+    wait until fifo_stream_done;
+
+    -- Six resets with words in the FIFO, asserted and released in both
+    -- orders.  A word offered in reset must be refused, nothing may come out
+    -- afterwards, and the words written next must arrive whole.
+    for k in 0 to 5 loop
+      m := 5 + 2 * k;
+      for i in 0 to m - 1 loop
+        put(seg_word(fifo_seg, i));
+      end loop;
+      if fifo_seg_rd /= m then
+        wait until fifo_seg_rd = m;
+      end if;
+      for i in m to m + 11 loop
+        put(seg_word(fifo_seg, i));
+      end loop;
+      if k mod 2 = 0 then
+        rst_a   <= '1';
+        wr_en   <= '1';
+        wr_data <= C_FIFO_POISON;
+        wait until rising_edge(clk_b);
+        rst_b <= '1';
+      else
+        wait until rising_edge(clk_b);
+        rst_b <= '1';
+        wait until rising_edge(clk_a);
+        rst_a   <= '1';
+        wr_en   <= '1';
+        wr_data <= C_FIFO_POISON;
+      end if;
+      wait until rising_edge(clk_a);
+      for i in 1 to 6 loop
+        wait until rising_edge(clk_a);
+        assert full = '1'
+          report "fifo_async: not full during reset" severity failure;
+      end loop;
+      wait_rd(4);
+      fifo_seg <= fifo_seg + 1;
+      wait_rd(2);
+      if k mod 4 < 2 then
+        wait until rising_edge(clk_a);
+        rst_a <= '0';
+        wr_en <= '0';
+        wait until rising_edge(clk_b);
+        rst_b <= '0';
+      else
+        rst_b <= '0';
+        wait until rising_edge(clk_a);
+        rst_a <= '0';
+        wr_en <= '0';
+      end if;
+      wait_rd(6);
+      for i in 1 to 6 loop
+        wait until rising_edge(clk_a);
+      end loop;
+      assert fifo_seg_rd = 0
+        report "fifo_async: a word appeared after reset" severity failure;
+      assert empty = '1' and full = '0'
+        report "fifo_async: not empty after reset" severity failure;
+    end loop;
+
+    m := 9;
+    for i in 0 to m - 1 loop
+      put(seg_word(fifo_seg, i));
+    end loop;
+    if fifo_seg_rd /= m then
+      wait until fifo_seg_rd = m;
+    end if;
+    wait_rd(20);
+    assert fifo_seg_rd = m and empty = '1'
+      report "fifo_async: wrong number of words after the last reset"
+      severity failure;
+    fifo_done <= true;
     wait;
   end process p_wr;
 
@@ -125,6 +221,7 @@ begin
     variable s2 : positive := 1234;
     variable r  : real;
     variable n  : natural := 0;   -- words received
+    variable in_rst : boolean := false;
   begin
     wait until rst_a = '0' and rst_b = '0';
     while n < C_FIFO_WORDS loop
@@ -156,23 +253,54 @@ begin
     assert saw_full or saw_empty
       report "fifo_async: never full and never empty, the case tests nothing"
       severity failure;
-    fifo_done <= true;
-    wait;
+    fifo_stream_done <= true;
+
+    -- The resets: every word read must be the next one of its stretch.
+    n := 0;
+    loop
+      wait until rising_edge(clk_b);
+      if rd_valid = '1' then
+        assert not in_rst
+          report "fifo_async: a word during reset" severity failure;
+        assert rd_data = seg_word(fifo_seg, n)
+          report "fifo_async: wrong word after a reset" severity failure;
+        n := n + 1;
+      end if;
+      in_rst := rst_b = '1';
+      if in_rst then
+        n := 0;
+      end if;
+      fifo_seg_rd <= n;
+      uniform(s1, s2, r);
+      if r * 100.0 < real(G_RD_PCT) then
+        rd_en <= '1';
+      else
+        rd_en <= '0';
+      end if;
+    end loop;
   end process p_rd;
 
   p_fifo_wr_time : process (clk_a)
   begin
-    if rising_edge(clk_a) and wr_en = '1' and full = '0' then
-      wr_time(wr_cnt mod 64) <= now;
-      wr_cnt <= wr_cnt + 1;
+    if rising_edge(clk_a) then
+      if rst_a = '1' then
+        wr_cnt <= 0;
+      elsif wr_en = '1' and full = '0' then
+        wr_time(wr_cnt mod 64) <= now;
+        wr_cnt <= wr_cnt + 1;
+      end if;
     end if;
   end process p_fifo_wr_time;
 
   p_fifo_rd_time : process (clk_b)
   begin
-    if rising_edge(clk_b) and rd_en = '1' and empty = '0' then
-      rd_time(rd_cnt mod 64) <= now;
-      rd_cnt <= rd_cnt + 1;
+    if rising_edge(clk_b) then
+      if rst_b = '1' then
+        rd_cnt <= 0;
+      elsif rd_en = '1' and empty = '0' then
+        rd_time(rd_cnt mod 64) <= now;
+        rd_cnt <= rd_cnt + 1;
+      end if;
     end if;
   end process p_fifo_rd_time;
 
@@ -181,7 +309,7 @@ begin
   -- synchronizer of one flop gives the same data and is caught only here.
   p_fifo_stages : process (empty, full)
   begin
-    if empty'event and empty = '0' then
+    if empty'event and empty = '0' and rst_a = '0' and rst_b = '0' then
       assert wr_cnt > rd_cnt
         report "fifo_async: not empty with nothing to read" severity failure;
       assert now - wr_time(rd_cnt mod 64) > 2 * T_B
@@ -189,7 +317,7 @@ begin
                "passed two flops"
         severity failure;
     end if;
-    if full'event and full = '0' and wr_cnt >= C_DEPTH then
+    if full'event and full = '0' and wr_cnt >= C_DEPTH and rst_a = '0' then
       assert now - rd_time((wr_cnt - C_DEPTH) mod 64) > 2 * T_A
         report "fifo_async: full cleared before the read pointer " &
                "passed two flops"
@@ -314,11 +442,17 @@ begin
       wait until rising_edge(clk_a);
       send(std_logic_vector(to_unsigned(16#A500# + k, 16)));
       wait_dst(k);
-      hs_rst_b <= '1';
+      if k mod 2 = 0 then
+        hs_rst_b <= '1';
+      end if;
       wait until rising_edge(clk_a);
       hs_rst_a <= '1';
       src_send <= '1';              -- offered during reset: must be ignored
       src_data <= C_POISON;
+      if k mod 2 = 1 then
+        wait until rising_edge(clk_b);
+        hs_rst_b <= '1';
+      end if;
       wait_dst(3);
       count := hs_count;
       for i in 1 to 8 loop
@@ -327,11 +461,18 @@ begin
           report "bus_sync_handshake: src_ready during reset" severity failure;
       end loop;
       wait_dst(8);
-      src_send <= '0';
-      wait until rising_edge(clk_a);
-      hs_rst_a <= '0';
-      wait until rising_edge(clk_b);
-      hs_rst_b <= '0';
+      if k mod 4 < 2 then
+        wait until rising_edge(clk_a);
+        hs_rst_a <= '0';
+        src_send <= '0';
+        wait until rising_edge(clk_b);
+        hs_rst_b <= '0';
+      else
+        hs_rst_b <= '0';
+        wait until rising_edge(clk_a);
+        hs_rst_a <= '0';
+        src_send <= '0';
+      end if;
       wait_dst(6);
       for i in 1 to 6 loop
         wait until rising_edge(clk_a);

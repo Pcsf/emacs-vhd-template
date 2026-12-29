@@ -9,9 +9,11 @@
 -- 3-4 dst_clk plus 2-3 src_clk periods: use it for configuration words and
 -- commands, and an async FIFO for streams.
 --
--- Assert src_rst and dst_rst together (each synchronous to its own clock):
--- both toggles must agree on their idle value after reset.  A reset drops a
--- word in flight: `dst_data` keeps the last word that had `dst_valid`.
+-- Reset both sides together (each reset synchronous to its own clock): the
+-- second must take effect within two periods of its clock after the first,
+-- and neither may be released before the other has taken effect, so that
+-- both toggles agree on their idle value.  A reset drops a word in flight:
+-- `dst_data` keeps the last word that had `dst_valid`.
 --
 -- Constraints (Vivado; u_hs is this instance):
 --   set_max_delay -datapath_only -from [get_cells u_hs/data_hold_reg[*]] \

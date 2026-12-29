@@ -9,3 +9,6 @@ fifo_one_flop_empty|fifo_async|s/if rd_gray_next = wr_gray_r2 then/if rd_gray_ne
 fifo_one_flop_full|fifo_async|s/(not rd_gray_w2(N downto N - 1)) & rd_gray_w2(N - 2 downto 0)/(not rd_gray_w1(N downto N - 1)) \& rd_gray_w1(N - 2 downto 0)/|fifo_async: full cleared before the read pointer passed two flops
 hs_one_flop_request|bus_sync_handshake|s/req_sync(1)/req_sync(0)/g|bus_sync_handshake: word delivered before the request passed two flops
 hs_one_flop_acknowledge|bus_sync_handshake|s/busy      <= req_tgl xor ack_sync(1);/busy      <= req_tgl xor ack_sync(0);/|bus_sync_handshake: ready before the acknowledge passed two flops
+fifo_full_low_in_reset|fifo_async|s/        full_r     <= '1';/        full_r     <= '0';/|fifo_async: not full during reset
+fifo_keeps_write_pointer|fifo_async|/^        wr_bin     <= (others => '0');$/d|fifo_async: not empty with nothing to read
+fifo_empty_low_in_reset|fifo_async|s/        empty_r    <= '1';/        empty_r    <= '0';/|fifo_async: wrong word after a reset
