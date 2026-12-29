@@ -32,7 +32,8 @@ ENTITIES := two_process entity_arch fsm counter sync_2ff reset_sync fifo_sync \
             axis_skid axi_lite_regs avalon_mm_regs bus_sync_handshake \
             i2c_master i2c_slave
 TESTBENCHES := entity_arch_tb two_process_tb axis_skid_tb tb_functional \
-               tb_functional_ip tb_bfm tb_i2c tb_util tb_level_sync
+               tb_functional_ip tb_bfm tb_i2c tb_util tb_level_sync \
+               tb_cdc_stress
 # tb_util_fail with each of these must exit non-zero and print TEST FAILED.
 FAIL_MODES := mismatch limit failure warning
 
@@ -56,7 +57,7 @@ sim: render
 	done
 	$(GHDL) -a $(GHDLFLAGS) test/tb_functional.vhd test/tb_functional_ip.vhd \
 	  test/tb_bfm.vhd test/tb_i2c.vhd test/tb_util.vhd test/tb_util_fail.vhd \
-	  test/tb_level_sync.vhd
+	  test/tb_level_sync.vhd test/tb_cdc_stress.vhd
 	set -e; for e in $(ENTITIES); do \
 	  $(GHDL) -e $(GHDLFLAGS) $$e; \
 	done
@@ -75,6 +76,7 @@ sim: render
 	  grep -q "TEST PASSED\|NOT REACHED" $(BUILD)/tb_util_fail_$$m.log && { echo "$$m: ran past the failure"; exit 1; }; \
 	  tail -1 $(BUILD)/tb_util_fail_$$m.log; \
 	done
+	@GHDL=$(GHDL) test/run-cdc-mutants.sh
 
 # The test-first bundle (vhdl-tpl-new-block) on the mk/ framework: the fresh
 # skeleton must fail TC-02 (RED), and one line of comb must make it pass.

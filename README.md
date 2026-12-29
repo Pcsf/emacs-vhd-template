@@ -586,7 +586,8 @@ make examples # the worked examples: each testbench passes and every
 make check    # all four
 ```
 
-`make sim` runs nine testbenches, plus four runs that must fail:
+`make sim` runs ten testbenches, plus four runs that must fail and four
+planted faults that must be caught:
 
 - `entity_arch_tb`: the rendered `testbench` template against `entity_arch`.
 - `two_process_tb`: the rendered `two_process_tb` template against `two_process`.
@@ -631,6 +632,14 @@ make check    # all four
   ratios (source 18 times faster, 18 times slower, nearly equal): pulses
   from 1 to 300 source cycles, a burst that ignores `src_busy`, and the
   source reset with the input held active.
+- `test/tb_cdc_stress.vhd`: fifo_async and bus_sync_handshake together at
+  ten clock ratios, from equal clocks to 1:116 in both directions, with
+  random stalls on both sides: 4000 words through the FIFO and 500 through
+  the handshake per ratio, each word once and in order, and the FIFO must
+  run full or empty. `test/cdc_mutants.txt` lists four faults (a FIFO that
+  never reports full, an empty flag one read late, a source that does not
+  wait for the acknowledge, a destination that reads the live word);
+  `test/run-cdc-mutants.sh` plants each one and the testbench must fail.
 
 The checks were validated by breaking the templates on purpose (wrong bit
 order, off-by-one counters, dropped skid register, ...) and confirming that

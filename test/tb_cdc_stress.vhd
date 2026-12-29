@@ -1,0 +1,264 @@
+-- fifo_async and bus_sync_handshake at ten clock ratios, from equal clocks to
+-- 1:116 in both directions, with random stalls on both sides.  Each case
+-- checks that every word arrives once, in order, and that the FIFO really
+-- ran full or empty.  The planted faults in test/cdc_mutants.txt must each
+-- make this testbench fail.  Run by `make check'.
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+use ieee.math_real.all;
+
+entity tb_cdc_stress_case is
+  generic (
+    G_T_A_PS : positive := 10000;   -- write / source clock period in ps
+    G_T_B_PS : positive := 13000;   -- read / destination clock period in ps
+    G_WR_PCT : natural  := 70;      -- chance of a write offer per wr_clk
+    G_RD_PCT : natural  := 70       -- chance of a read request per rd_clk
+  );
+  port (
+    done : out boolean
+  );
+end entity tb_cdc_stress_case;
+
+architecture sim of tb_cdc_stress_case is
+
+  constant T_A : time := G_T_A_PS * 1 ps;
+  constant T_B : time := G_T_B_PS * 1 ps;
+
+  constant C_FIFO_WORDS : natural := 4000;
+  constant C_HS_WORDS   : natural := 500;
+  -- Far beyond the slowest case; only a stalled design reaches it.
+  constant T_LIMIT : time := 60000 * (T_A + T_B);
+
+  signal clk_a, clk_b : std_logic := '0';
+  signal rst_a, rst_b : std_logic := '1';
+  signal done_i       : boolean := false;
+
+  signal wr_en, full, rd_en, rd_valid, empty : std_logic := '0';
+  signal wr_data, rd_data : std_logic_vector(7 downto 0) := (others => '0');
+  signal saw_full, saw_empty : boolean := false;
+  signal fifo_done : boolean := false;
+
+  signal src_data, dst_data : std_logic_vector(15 downto 0) := (others => '0');
+  signal src_send, src_ready, dst_valid : std_logic := '0';
+  signal hs_done : boolean := false;
+
+  function fifo_word (n : natural) return std_logic_vector is
+  begin
+    return std_logic_vector(to_unsigned(n mod 256, 8));
+  end function fifo_word;
+
+  function hs_word (n : natural) return std_logic_vector is
+  begin
+    return std_logic_vector(to_unsigned((n * 257 + 1) mod 65536, 16));
+  end function hs_word;
+
+begin
+
+  done <= done_i;
+
+  clk_a <= not clk_a after T_A / 2 when not done_i else '0';
+  clk_b <= not clk_b after T_B / 2 when not done_i else '0';
+
+  p_rst : process
+  begin
+    wait for 8 * T_A + 8 * T_B;
+    wait until rising_edge(clk_a);
+    rst_a <= '0';
+    wait until rising_edge(clk_b);
+    rst_b <= '0';
+    wait;
+  end process p_rst;
+
+  -- fifo_async ---------------------------------------------------------------
+  u_fifo : entity work.fifo_async
+    port map (wr_clk => clk_a, wr_rst => rst_a, wr_en => wr_en,
+              wr_data => wr_data, full => full,
+              rd_clk => clk_b, rd_rst => rst_b, rd_en => rd_en,
+              rd_data => rd_data, rd_valid => rd_valid, empty => empty);
+
+  p_wr : process
+    variable s1 : positive := 11;
+    variable s2 : positive := 97;
+    variable r  : real;
+    variable n  : natural := 0;   -- words accepted
+  begin
+    wait until rst_a = '0' and rst_b = '0';
+    while n < C_FIFO_WORDS loop
+      wait until rising_edge(clk_a);
+      if wr_en = '1' and full = '0' then
+        n := n + 1;
+      end if;
+      if full = '1' then
+        saw_full <= true;
+      end if;
+      uniform(s1, s2, r);
+      if n < C_FIFO_WORDS and r * 100.0 < real(G_WR_PCT) then
+        wr_en   <= '1';
+        wr_data <= fifo_word(n);
+      else
+        wr_en <= '0';
+      end if;
+    end loop;
+    wr_en <= '0';
+    wait;
+  end process p_wr;
+
+  p_rd : process
+    variable s1 : positive := 5;
+    variable s2 : positive := 1234;
+    variable r  : real;
+    variable n  : natural := 0;   -- words received
+  begin
+    wait until rst_a = '0' and rst_b = '0';
+    while n < C_FIFO_WORDS loop
+      wait until rising_edge(clk_b);
+      if rd_valid = '1' then
+        assert rd_data = fifo_word(n)
+          report "fifo_async: word " & integer'image(n) & " is wrong"
+          severity failure;
+        n := n + 1;
+      end if;
+      if empty = '1' and n > 0 and n < C_FIFO_WORDS then
+        saw_empty <= true;
+      end if;
+      uniform(s1, s2, r);
+      if r * 100.0 < real(G_RD_PCT) then
+        rd_en <= '1';
+      else
+        rd_en <= '0';
+      end if;
+    end loop;
+    rd_en <= '0';
+    for i in 1 to 20 loop
+      wait until rising_edge(clk_b);
+      assert rd_valid = '0'
+        report "fifo_async: a word after the last one" severity failure;
+    end loop;
+    assert empty = '1'
+      report "fifo_async: not empty at the end" severity failure;
+    assert saw_full or saw_empty
+      report "fifo_async: never full and never empty, the case tests nothing"
+      severity failure;
+    fifo_done <= true;
+    wait;
+  end process p_rd;
+
+  -- bus_sync_handshake -------------------------------------------------------
+  u_hs : entity work.bus_sync_handshake
+    port map (src_clk => clk_a, src_rst => rst_a, src_data => src_data,
+              src_send => src_send, src_ready => src_ready,
+              dst_clk => clk_b, dst_rst => rst_b, dst_data => dst_data,
+              dst_valid => dst_valid);
+
+  -- src_data changes on every clock, also while a transfer is in flight, so
+  -- only the frozen copy gives the right word.
+  p_src : process
+    variable s1    : positive := 3;
+    variable s2    : positive := 77;
+    variable r     : real;
+    variable n     : natural := 0;   -- words accepted
+    variable noise : natural := 0;
+  begin
+    wait until rst_a = '0' and rst_b = '0';
+    while n < C_HS_WORDS loop
+      wait until rising_edge(clk_a);
+      if src_send = '1' and src_ready = '1' then
+        n := n + 1;
+      end if;
+      uniform(s1, s2, r);
+      if n < C_HS_WORDS and r < 0.5 then
+        src_send <= '1';
+        src_data <= hs_word(n);
+      else
+        noise    := (noise + 4093) mod 65536;
+        src_send <= '0';
+        src_data <= std_logic_vector(to_unsigned(noise, 16));
+      end if;
+    end loop;
+    src_send <= '0';
+    wait;
+  end process p_src;
+
+  p_dst : process
+    variable n : natural := 0;   -- words received
+  begin
+    wait until rst_a = '0' and rst_b = '0';
+    while n < C_HS_WORDS loop
+      wait until rising_edge(clk_b);
+      if dst_valid = '1' then
+        assert dst_data = hs_word(n)
+          report "bus_sync_handshake: word " & integer'image(n) & " is wrong"
+          severity failure;
+        n := n + 1;
+      end if;
+    end loop;
+    for i in 1 to 20 loop
+      wait until rising_edge(clk_b);
+      assert dst_valid = '0'
+        report "bus_sync_handshake: a word after the last one" severity failure;
+    end loop;
+    hs_done <= true;
+    wait;
+  end process p_dst;
+
+  p_end : process
+  begin
+    wait until fifo_done and hs_done for T_LIMIT;
+    assert fifo_done
+      report "fifo_async: words missing, the case timed out" severity failure;
+    assert hs_done
+      report "bus_sync_handshake: words missing, the case timed out"
+      severity failure;
+    report "cdc_stress PASS Ta=" & integer'image(G_T_A_PS) & "ps Tb=" &
+           integer'image(G_T_B_PS) & "ps wr=" & integer'image(G_WR_PCT) &
+           "% rd=" & integer'image(G_RD_PCT) & "% fifo_full=" &
+           boolean'image(saw_full) & " fifo_empty=" & boolean'image(saw_empty);
+    done_i <= true;
+    wait;
+  end process p_end;
+
+end architecture sim;
+
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity tb_cdc_stress is
+end entity tb_cdc_stress;
+
+architecture sim of tb_cdc_stress is
+
+  type t_ints is array (0 to 9) of positive;
+  constant C_T_A_PS : t_ints :=
+    (10000, 13000, 2000, 41000, 10000, 10000, 3000, 1007, 7000, 811000);
+  constant C_T_B_PS : t_ints :=
+    (13000, 10000, 41000, 2000, 10000, 10000, 1007, 3000, 811000, 7000);
+  constant C_WR_PCT : t_ints := (70, 70, 90, 90, 95, 30, 100, 100, 100, 20);
+  constant C_RD_PCT : t_ints := (70, 70, 90, 90, 30, 95, 100, 100, 20, 100);
+
+  type t_done is array (t_ints'range) of boolean;
+  signal done : t_done;
+
+begin
+
+  g_case : for i in t_ints'range generate
+    u_case : entity work.tb_cdc_stress_case
+      generic map (G_T_A_PS => C_T_A_PS(i), G_T_B_PS => C_T_B_PS(i),
+                   G_WR_PCT => C_WR_PCT(i), G_RD_PCT => C_RD_PCT(i))
+      port map (done => done(i));
+  end generate g_case;
+
+  -- A failing case stops the run with severity failure before this point.
+  p_end : process
+  begin
+    for i in done'range loop
+      if not done(i) then
+        wait until done(i);
+      end if;
+    end loop;
+    report "TEST PASSED";
+    wait;
+  end process p_end;
+
+end architecture sim;
